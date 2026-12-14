@@ -3,7 +3,7 @@
 
 从 memory_card.py 拆出，只负责「从事件库里挑出这一轮该回忆哪几条」。
 存储、写入、归纳仍在 memory_card；embed / cosine / 阈值 / 时间工具统一来自
-memory_util（叶子模块），依赖方向单向，不再反向 import memory_card。
+memory_util。只有开启分段检索时才向 memory_card 查询当前用户的状态目录。
 测试里替换 `memory_util.embed = fake` 之类的 patch 仍然生效。
 """
 import datetime
@@ -37,13 +37,30 @@ def _favorite_first(episodes, k):
     return out[:k]
 
 
-def _semantic_hits(episodes, q_vec, now, threshold):
+def eligible(data):
+    superseded = mu.superseded_ep_ids(data)
+    return [e for e in data.get('episodes', [])
+            if not e.get('inactive') and e.get('id') not in superseded
+            and not mu.is_reading_event(e)]
+
+
+def _semantic_hits(episodes, q_vec, now, threshold, query='', segment_floor=.66):
     """按语义相似度过滤并排序（相似度决定是否命中，加权只影响顺序）。"""
+    lifts = {}
+    if len(query.strip()) >= 14:
+        import runtime_config
+        if runtime_config.get('recall_segment_max', False):
+            import memory_card
+            import recall_index
+            lifts = recall_index.scores(memory_card.state_dir(), episodes, q_vec)
     scored = []
     for ep in episodes:
         text = ' '.join([ep.get('summary', ''), ep.get('user_said', ''),
                          ep.get('character_said', '')])
         sim = mu.cosine(q_vec, mu.embed(text))
+        segment = lifts.get(ep.get('id'), 0)
+        if segment >= segment_floor:
+            sim = max(sim, segment)
         if sim >= threshold:
             score = (sim + ep.get('importance', 1) * 0.02
                      + _recency_bonus(ep, now))
@@ -105,9 +122,7 @@ def retrieve(data, query, k=None):
     收藏事件不参与遗忘，排序时加分（固定保留 + 优先注入）。
     """
     k = mu.RECALL_K if k is None else k
-    episodes = [e for e in data['episodes']
-                if not e.get('inactive') and e.get('id') not in mu.superseded_ep_ids(data)
-                and not mu.is_reading_event(e)]
+    episodes = eligible(data)
     if not episodes:
         return []
     q_vec = mu.embed(query or '')
@@ -120,9 +135,9 @@ def retrieve(data, query, k=None):
     if not (memory_intent or relation_intent):
         # 普通话题：强关系事件不参与召回，否则一句话能把整轮拽回感情确认
         pool = [e for e in episodes if e.get('id') not in strong]
-        return _semantic_hits(pool, q_vec, now, mu.RECALL_THRESHOLD)[:k]
+        return _semantic_hits(pool, q_vec, now, mu.RECALL_THRESHOLD, query or '')[:k]
 
-    hits = _semantic_hits(episodes, q_vec, now, mu.RECALL_INTENT_THRESHOLD)
+    hits = _semantic_hits(episodes, q_vec, now, mu.RECALL_INTENT_THRESHOLD, query or '', .47)
     # 问关系/思念时，补位只从强关系事件里挑：否则补进来的是最近几件日常，
     # 问「想不想我」却答出前天买了什么书。
     fill_pool = episodes if memory_intent else [e for e in episodes

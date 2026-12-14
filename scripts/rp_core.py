@@ -716,9 +716,6 @@ def _build_system_inner(message, *, model_key, card_text, identity, speakers,
         message, prev_reply=prev_reply, query=q, stats=card,
         group=bool(group_note), disclosure=disclosure_on))
 
-    # 角色卡原作条目：她自己的设定，不是用户数据，脱敏时照常注入
-    system += add('lore', lore_rag.block(message, prev_reply=prev_reply, query=q))
-
     # 熟悉话题的展开提示：放在群聊约束之前（约束仍最后，权重最高）
     if expert:
         system += add('expert_hint', cfg.GROUP_EXPERT_HINT)
